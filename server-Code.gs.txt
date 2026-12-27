@@ -1,0 +1,104 @@
+/**
+ * PhilanTop – שרת פיילוט (Google Apps Script + Google Sheet)
+ * הדבק את כל הקובץ ב-Extensions → Apps Script של הגיליון, הרץ setup() פעם אחת, ואז Deploy → Web app.
+ * הרשאות פריסה: Execute as: Me | Who has access: Anyone
+ */
+const SHEETS = {
+  Config: ['key', 'value'],
+  Opportunities: ['id', 'tag', 'title', 'why', 'time', 'skills', 'active'],
+  Users: ['uid', 'name', 'joined', 'effort'],
+  Captures: ['id', 'uid', 'name', 'how', 'good', 'ts'],
+  Requests: ['id', 'ts', 'uid', 'userName', 'opp', 'oppTitle', 'person', 'how', 'good', 'msg', 'status', 'thanks', 'operatorNote', 'updated'],
+  Reports: ['ts', 'uid', 'kind', 'text'],
+  Communities: ['ts', 'uid', 'community']
+};
+// סטטוסים שהמפעיל קובע בעמודה status בגיליון Requests:
+// ממתין | אושר | נפתחה קבוצה | אומת | נדחה
+
+function setup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(SHEETS).forEach(function (n) {
+    let sh = ss.getSheetByName(n) || ss.insertSheet(n);
+    sh.getRange(1, 1, 1, SHEETS[n].length).setValues([SHEETS[n]]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  });
+  const cfg = ss.getSheetByName('Config');
+  if (cfg.getLastRow() < 2) cfg.appendRow(['community_code', 'שנה-אותי-' + Math.floor(1000 + Math.random() * 9000)]);
+  const op = ss.getSheetByName('Opportunities');
+  if (op.getLastRow() < 2) op.appendRow(['job1', 'משרה פתוחה', 'כותרת המשרה (דוגמה, מחק או ערוך)', 'למה היא רלוונטית, משפט אחד', 'שיחת היכרות של 15 דקות', 'תחום', 'TRUE']);
+  const first = ss.getSheetByName('Sheet1') || ss.getSheetByName('גיליון1');
+  if (first && ss.getSheets().length > 1) ss.deleteSheet(first);
+}
+
+function sheet_(n) { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(n); }
+function code_() {
+  const v = sheet_('Config').getDataRange().getValues();
+  for (let i = 1; i < v.length; i++) if (v[i][0] === 'community_code') return String(v[i][1]).trim();
+  return '';
+}
+function ok_(code) { const c = code_(); return c && String(code || '').trim() === c; }
+function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function rows_(n) {
+  const v = sheet_(n).getDataRange().getValues(), h = v.shift();
+  return v.map(function (r) { const o = {}; h.forEach(function (k, i) { o[k] = r[i]; }); return o; });
+}
+
+function doGet(e) {
+  const p = e.parameter || {};
+  if (p.action === 'ping') return out_({ ok: true });
+  if (!ok_(p.code)) return out_({ ok: false, error: 'code' });
+  if (p.action === 'state') {
+    const opps = rows_('Opportunities').filter(function (o) { return String(o.active).toUpperCase() === 'TRUE' && o.id; })
+      .map(function (o) { return { id: String(o.id), tag: o.tag, title: o.title, why: o.why, time: o.time, skills: o.skills }; });
+    const reqs = rows_('Requests').filter(function (r) { return r.uid === p.uid; })
+      .map(function (r) { return { id: String(r.id), status: String(r.status || 'ממתין') }; });
+    return out_({ ok: true, opps: opps, reqs: reqs });
+  }
+  return out_({ ok: false });
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const d = JSON.parse(e.postData.contents);
+    if (!ok_(d.code)) return out_({ ok: false, error: 'code' });
+    const now = new Date();
+    const uid = String(d.uid || '').slice(0, 40);
+    const t = function (s, n) { return String(s == null ? '' : s).slice(0, n || 500); };
+    switch (d.action) {
+      case 'join': {
+        const u = rows_('Users').some(function (r) { return r.uid === uid; });
+        if (!u) sheet_('Users').appendRow([uid, t(d.name, 60), now, JSON.stringify(d.effort || [])]);
+        break;
+      }
+      case 'capture':
+        sheet_('Captures').appendRow([t(d.id, 20), uid, t(d.name), t(d.how), t(d.good), now]); break;
+      case 'request':
+        sheet_('Requests').appendRow([t(d.id, 20), now, uid, t(d.name, 60), t(d.opp, 40), t(d.oppTitle), t(d.person), t(d.how), t(d.good), t(d.msg, 800), 'ממתין', '', '', now]); break;
+      case 'verify': {
+        const sh = sheet_('Requests'), v = sh.getDataRange().getValues();
+        for (let i = 1; i < v.length; i++) if (String(v[i][0]) === String(d.id) && v[i][2] === uid) {
+          sh.getRange(i + 1, 12).setValue(t(d.thanks, 400));
+          sh.getRange(i + 1, 13).setValue('המשתמש אישר שהייתה שיחה. לאמת מול הצד השני ואז לשנות status ל"אומת"');
+          sh.getRange(i + 1, 14).setValue(now);
+        }
+        break;
+      }
+      case 'report': sheet_('Reports').appendRow([now, uid, t(d.kind, 20), t(d.text, 1000)]); break;
+      case 'community': sheet_('Communities').appendRow([now, uid, t(d.community)]); break;
+      case 'delete':
+        ['Users', 'Captures', 'Requests', 'Reports', 'Communities'].forEach(function (n) {
+          const sh = sheet_(n), v = sh.getDataRange().getValues(), h = v[0], c = h.indexOf('uid');
+          for (let i = v.length - 1; i >= 1; i--) if (v[i][c] === uid) sh.deleteRow(i + 1);
+        });
+        break;
+      default: return out_({ ok: false, error: 'action' });
+    }
+    return out_({ ok: true });
+  } catch (err) {
+    return out_({ ok: false, error: String(err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
