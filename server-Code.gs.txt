@@ -1,104 +1,231 @@
 /**
- * PhilanTop – שרת פיילוט (Google Apps Script + Google Sheet)
- * הדבק את כל הקובץ ב-Extensions → Apps Script של הגיליון, הרץ setup() פעם אחת, ואז Deploy → Web app.
- * הרשאות פריסה: Execute as: Me | Who has access: Anyone
+ * PhilanTop – שרת פיילוט, גרסה 2 (Google Apps Script + Google Sheet)
+ * עדכון: מדביקים במקום הקוד הקודם, מריצים setup פעם אחת,
+ * ואז Deploy → Manage deployments → עיפרון → Version: New version → Deploy (הכתובת נשארת אותה כתובת).
  */
+const VERSION = 2;
 const SHEETS = {
   Config: ['key', 'value'],
-  Opportunities: ['id', 'tag', 'title', 'why', 'time', 'skills', 'active'],
+  Opportunities: ['id', 'tag', 'title', 'why', 'time', 'skills', 'active', 'kind', 'uid', 'contact', 'created'],
   Users: ['uid', 'name', 'joined', 'effort'],
-  Captures: ['id', 'uid', 'name', 'how', 'good', 'ts'],
-  Requests: ['id', 'ts', 'uid', 'userName', 'opp', 'oppTitle', 'person', 'how', 'good', 'msg', 'status', 'thanks', 'operatorNote', 'updated'],
+  Requests: ['id', 'ts', 'uid', 'userName', 'opp', 'oppTitle', 'person', 'how', 'good', 'msg', 'status', 'thanks', 'operatorNote', 'updated',
+    'token', 'contact', 'confirmHelper', 'confirmPerson', 'verifiedAt'],
   Reports: ['ts', 'uid', 'kind', 'text'],
   Communities: ['ts', 'uid', 'community']
 };
-// סטטוסים שהמפעיל קובע בעמודה status בגיליון Requests:
-// ממתין | אושר | נפתחה קבוצה | אומת | נדחה
+const ST = { WAIT: 'ממתין', PERSON: 'צד אחד אישר', OPEN: 'אושר', DONE: 'אומת', NO: 'נדחה' };
 
+/** בטוח להריץ שוב ושוב: מוסיף לשוניות ועמודות חסרות, לא מוחק נתונים. */
 function setup() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   Object.keys(SHEETS).forEach(function (n) {
-    let sh = ss.getSheetByName(n) || ss.insertSheet(n);
-    sh.getRange(1, 1, 1, SHEETS[n].length).setValues([SHEETS[n]]).setFontWeight('bold');
+    const sh = ss.getSheetByName(n) || ss.insertSheet(n);
+    const have = head_(sh);
+    SHEETS[n].forEach(function (c) {
+      if (have.indexOf(c) < 0) { have.push(c); sh.getRange(1, have.length).setValue(c); }
+    });
     sh.setFrozenRows(1);
   });
-  const cfg = ss.getSheetByName('Config');
-  if (cfg.getLastRow() < 2) cfg.appendRow(['community_code', 'שנה-אותי-' + Math.floor(1000 + Math.random() * 9000)]);
-  const op = ss.getSheetByName('Opportunities');
-  if (op.getLastRow() < 2) op.appendRow(['job1', 'משרה פתוחה', 'כותרת המשרה (דוגמה, מחק או ערוך)', 'למה היא רלוונטית, משפט אחד', 'שיחת היכרות של 15 דקות', 'תחום', 'TRUE']);
-  const first = ss.getSheetByName('Sheet1') || ss.getSheetByName('גיליון1');
-  if (first && ss.getSheets().length > 1) ss.deleteSheet(first);
+  ['community_code', 'operator_code'].forEach(function (k) {
+    if (!cfg_(k)) add_('Config', { key: k, value: (k === 'operator_code' ? 'op-' : 'pt-') + Utilities.getUuid().slice(0, 8) });
+  });
+  // שורת הדוגמה מהגרסה הקודמת לא תוצג כמשרה אמיתית
+  rows_('Opportunities').forEach(function (o) {
+    if (String(o.title).indexOf('(דוגמה, מחק או ערוך)') >= 0) set_('Opportunities', o._row, { active: 'FALSE' });
+  });
 }
 
+/* ---------- עזר ---------- */
 function sheet_(n) { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(n); }
-function code_() {
-  const v = sheet_('Config').getDataRange().getValues();
-  for (let i = 1; i < v.length; i++) if (v[i][0] === 'community_code') return String(v[i][1]).trim();
-  return '';
+function head_(sh) {
+  const c = sh.getLastColumn();
+  return c ? sh.getRange(1, 1, 1, c).getValues()[0].map(String) : [];
 }
-function ok_(code) { const c = code_(); return c && String(code || '').trim() === c; }
-function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 function rows_(n) {
-  const v = sheet_(n).getDataRange().getValues(), h = v.shift();
-  return v.map(function (r) { const o = {}; h.forEach(function (k, i) { o[k] = r[i]; }); return o; });
+  const sh = sheet_(n);
+  if (!sh || sh.getLastRow() < 2) return [];
+  const v = sh.getDataRange().getValues(), h = v.shift();
+  return v.map(function (r, i) { const o = { _row: i + 2 }; h.forEach(function (k, j) { o[k] = r[j]; }); return o; });
+}
+// גרש בתחילת הערך: שומר אפסים בטלפון, ומונע מטקסט של משתמש להפוך לנוסחה
+function cell_(x) { return typeof x === 'string' && /^[=+\-@\d\t]/.test(x) ? "'" + x : x; }
+function add_(n, o) {
+  const sh = sheet_(n);
+  sh.appendRow(head_(sh).map(function (k) { return o[k] == null ? '' : cell_(o[k]); }));
+}
+function set_(n, row, o) {
+  const sh = sheet_(n), h = head_(sh);
+  Object.keys(o).forEach(function (k) { const c = h.indexOf(k); if (c >= 0) sh.getRange(row, c + 1).setValue(cell_(o[k])); });
+}
+function cfg_(k) {
+  const r = rows_('Config').filter(function (x) { return x.key === k; })[0];
+  return r ? String(r.value).trim() : '';
+}
+function same_(k, given) { const c = cfg_(k); return !!c && String(given || '').trim() === c; }
+function t_(s, n) { return String(s == null ? '' : s).trim().slice(0, n || 300); }
+function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function ms_(d) { return d instanceof Date ? d.getTime() : (d ? new Date(d).getTime() || 0 : 0); }
+function live_(o) { return !!o.id && String(o.active).toUpperCase() === 'TRUE'; }
+function status_(r) { const s = String(r.status || ST.WAIT); return s === 'נפתחה קבוצה' ? ST.OPEN : s; }
+function byId_(n, id) { return rows_(n).filter(function (r) { return String(r.id) === String(id); })[0]; }
+function byToken_(t) { return String(t || '').length < 20 ? null : rows_('Requests').filter(function (r) { return r.token === t; })[0]; }
+// מוחק את פרטי האדם השלישי ומשאיר רק שורה ריקה לספירה
+function forget_(r) { set_('Requests', r._row, { status: status_(r) === ST.DONE ? ST.DONE : ST.NO, person: '', how: '', good: '', msg: '', contact: '', thanks: '', updated: new Date() }); }
+function settle_(id) {
+  const r = byId_('Requests', id);
+  if (r && status_(r) === ST.OPEN && r.confirmHelper && r.confirmPerson) set_('Requests', r._row, { status: ST.DONE, verifiedAt: new Date() });
+}
+
+/* ---------- מה כל אחד רואה ---------- */
+function memberState_(uid) {
+  const opps = rows_('Opportunities'), reqs = rows_('Requests'), mine = {};
+  opps.forEach(function (o) { if (uid && o.uid === uid) mine[String(o.id)] = true; });
+  const view = function (o) {
+    return { id: String(o.id), kind: o.kind || 'job', title: String(o.title), why: String(o.why), time: String(o.time), skills: String(o.skills) };
+  };
+  return {
+    ok: true, v: VERSION,
+    opps: opps.filter(function (o) { return live_(o) && !mine[String(o.id)]; }).map(view),
+    mine: opps.filter(function (o) { return mine[String(o.id)]; }).map(function (o) {
+      const x = view(o); x.state = live_(o) ? 'live' : (String(o.active).toUpperCase() === 'PENDING' ? 'pending' : 'closed'); return x;
+    }),
+    reqs: reqs.filter(function (r) { return r.uid === uid; }).map(function (r) {
+      return { id: String(r.id), opp: String(r.opp), title: String(r.oppTitle), person: String(r.person), status: status_(r), token: r.token,
+        thanks: String(r.thanks), confirmed: !!r.confirmHelper, personConfirmed: !!r.confirmPerson, ts: ms_(r.ts), vts: ms_(r.verifiedAt) };
+    }),
+    incoming: reqs.filter(function (r) { const s = status_(r); return mine[String(r.opp)] && (s === ST.PERSON || s === ST.OPEN); }).map(function (r) {
+      const open = status_(r) === ST.OPEN;
+      return { id: String(r.id), title: String(r.oppTitle), via: String(r.userName), good: String(r.good), open: open,
+        person: open ? String(r.person) : '', contact: open ? String(r.contact) : '' };
+    })
+  };
+}
+function guestState_(r) {
+  const o = byId_('Opportunities', r.opp) || {}, s = status_(r), open = s === ST.OPEN || s === ST.DONE;
+  return { ok: true, v: VERSION, status: s, person: String(r.person), via: String(r.userName), kind: o.kind || 'job', title: String(r.oppTitle),
+    why: String(o.why || ''), time: String(o.time || ''), msg: String(r.msg), confirmed: !!r.confirmPerson,
+    contact: open ? String(o.contact || '') : '' };
+}
+function operatorState_() {
+  const users = rows_('Users'), opps = rows_('Opportunities'), reqs = rows_('Requests'), active = {};
+  reqs.forEach(function (r) { active[r.uid] = 1; });
+  opps.forEach(function (o) { if (o.uid) active[o.uid] = 1; });
+  const count = function (l) { return reqs.filter(function (r) { return l.indexOf(status_(r)) >= 0; }).length; };
+  return {
+    ok: true, v: VERSION,
+    stats: { members: users.length, active: users.filter(function (u) { return active[u.uid]; }).length,
+      opps: opps.filter(function (o) { return live_(o); }).length, open: count([ST.OPEN, ST.DONE]), verified: count([ST.DONE]) },
+    pending: opps.filter(function (o) { return String(o.active).toUpperCase() === 'PENDING'; }).map(function (o) {
+      return { id: String(o.id), kind: o.kind || 'job', title: String(o.title), why: String(o.why), time: String(o.time), contact: String(o.contact) };
+    }),
+    live: opps.filter(live_).map(function (o) { return { id: String(o.id), kind: o.kind || 'job', title: String(o.title) }; }),
+    reqs: reqs.filter(function (r) { const s = status_(r); return s !== ST.NO && s !== ST.DONE; }).map(function (r) {
+      const o = byId_('Opportunities', r.opp) || {};
+      return { id: String(r.id), title: String(r.oppTitle), via: String(r.userName), person: String(r.person), good: String(r.good),
+        status: status_(r), contact: String(r.contact), needsMe: status_(r) === ST.PERSON && !o.uid, ts: ms_(r.ts) };
+    }),
+    reports: rows_('Reports').slice(-20).reverse().map(function (r) { return { ts: ms_(r.ts), kind: String(r.kind), text: String(r.text) }; })
+  };
 }
 
 function doGet(e) {
-  const p = e.parameter || {};
-  if (p.action === 'ping') return out_({ ok: true });
-  if (!ok_(p.code)) return out_({ ok: false, error: 'code' });
-  if (p.action === 'state') {
-    const opps = rows_('Opportunities').filter(function (o) { return String(o.active).toUpperCase() === 'TRUE' && o.id; })
-      .map(function (o) { return { id: String(o.id), tag: o.tag, title: o.title, why: o.why, time: o.time, skills: o.skills }; });
-    const reqs = rows_('Requests').filter(function (r) { return r.uid === p.uid; })
-      .map(function (r) { return { id: String(r.id), status: String(r.status || 'ממתין') }; });
-    return out_({ ok: true, opps: opps, reqs: reqs });
-  }
-  return out_({ ok: false });
+  const p = (e && e.parameter) || {};
+  if (p.action === 'state') return out_(same_('community_code', p.code) ? memberState_(p.uid) : { ok: false, error: 'code' });
+  if (p.action === 'guest') { const r = byToken_(p.t); return out_(r ? guestState_(r) : { ok: false, error: 'link' }); }
+  return out_({ ok: true, v: VERSION });
 }
 
 function doPost(e) {
   const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
   try {
-    const d = JSON.parse(e.postData.contents);
-    if (!ok_(d.code)) return out_({ ok: false, error: 'code' });
-    const now = new Date();
-    const uid = String(d.uid || '').slice(0, 40);
-    const t = function (s, n) { return String(s == null ? '' : s).slice(0, n || 500); };
-    switch (d.action) {
-      case 'join': {
-        const u = rows_('Users').some(function (r) { return r.uid === uid; });
-        if (!u) sheet_('Users').appendRow([uid, t(d.name, 60), now, JSON.stringify(d.effort || [])]);
-        break;
-      }
-      case 'capture':
-        sheet_('Captures').appendRow([t(d.id, 20), uid, t(d.name), t(d.how), t(d.good), now]); break;
-      case 'request':
-        sheet_('Requests').appendRow([t(d.id, 20), now, uid, t(d.name, 60), t(d.opp, 40), t(d.oppTitle), t(d.person), t(d.how), t(d.good), t(d.msg, 800), 'ממתין', '', '', now]); break;
-      case 'verify': {
-        const sh = sheet_('Requests'), v = sh.getDataRange().getValues();
-        for (let i = 1; i < v.length; i++) if (String(v[i][0]) === String(d.id) && v[i][2] === uid) {
-          sh.getRange(i + 1, 12).setValue(t(d.thanks, 400));
-          sh.getRange(i + 1, 13).setValue('המשתמש אישר שהייתה שיחה. לאמת מול הצד השני ואז לשנות status ל"אומת"');
-          sh.getRange(i + 1, 14).setValue(now);
-        }
-        break;
-      }
-      case 'report': sheet_('Reports').appendRow([now, uid, t(d.kind, 20), t(d.text, 1000)]); break;
-      case 'community': sheet_('Communities').appendRow([now, uid, t(d.community)]); break;
-      case 'delete':
-        ['Users', 'Captures', 'Requests', 'Reports', 'Communities'].forEach(function (n) {
-          const sh = sheet_(n), v = sh.getDataRange().getValues(), h = v[0], c = h.indexOf('uid');
-          for (let i = v.length - 1; i >= 1; i--) if (v[i][c] === uid) sh.deleteRow(i + 1);
-        });
-        break;
-      default: return out_({ ok: false, error: 'action' });
-    }
-    return out_({ ok: true });
+    lock.waitLock(20000);
+    return out_(handle_(JSON.parse(e.postData.contents)));
   } catch (err) {
-    return out_({ ok: false, error: String(err) });
-  } finally {
-    lock.releaseLock();
+    return out_({ ok: false, error: 'server' });
+  } finally { lock.releaseLock(); }
+}
+
+function handle_(d) {
+  const now = new Date(), a = String(d.action);
+
+  /* האדם שקיבל קישור אישי: בלי הרשמה, רק עם הקישור שלו */
+  if (a.indexOf('guest_') === 0) {
+    const r = byToken_(d.t);
+    if (!r) return { ok: false, error: 'link' };
+    const s = status_(r);
+    if (a === 'guest_yes') {
+      if (s !== ST.WAIT) return { ok: false, error: 'state' };
+      if (!t_(d.contact)) return { ok: false, error: 'contact' };
+      set_('Requests', r._row, { status: ST.PERSON, contact: t_(d.contact, 120), updated: now });
+    } else if (a === 'guest_no') forget_(r);
+    else if (a === 'guest_confirm') {
+      if (s !== ST.OPEN) return { ok: false, error: 'state' };
+      set_('Requests', r._row, { confirmPerson: now, thanks: t_(d.thanks, 300), updated: now });
+      settle_(r.id);
+    } else if (a === 'guest_report') add_('Reports', { ts: now, uid: '', kind: 'מקישור אישי', text: t_(d.text, 1000) + ' [בקשה ' + r.id + ']' });
+    else return { ok: false, error: 'action' };
+    return guestState_(byId_('Requests', r.id));
   }
+
+  /* מפעיל */
+  if (a.indexOf('op_') === 0) {
+    if (!same_('operator_code', d.op)) return { ok: false, error: 'code' };
+    if (a === 'op_opp') {
+      const o = byId_('Opportunities', d.id);
+      if (o) set_('Opportunities', o._row, { active: d.yes ? 'TRUE' : 'FALSE' });
+    } else if (a === 'op_add') {
+      add_('Opportunities', { id: 'o' + Utilities.getUuid().slice(0, 8), kind: d.kind === 'seek' ? 'seek' : 'job', title: t_(d.title, 120), why: t_(d.why), time: t_(d.time, 80),
+        skills: t_(d.skills, 120), contact: t_(d.contact, 120), active: 'TRUE', created: now });
+    } else if (a === 'op_req') {
+      const r = byId_('Requests', d.id);
+      if (r && !d.yes) forget_(r);
+      else if (r && status_(r) === ST.PERSON) set_('Requests', r._row, { status: ST.OPEN, updated: now });
+    } else if (a !== 'op_state') return { ok: false, error: 'action' };
+    return operatorState_();
+  }
+
+  /* חבר קהילה */
+  if (!same_('community_code', d.code)) return { ok: false, error: 'code' };
+  const uid = t_(d.uid, 40);
+  if (uid.length < 10) return { ok: false, error: 'uid' };
+  const own = function (r) { return r && r.uid === uid; };
+  if (a === 'join') {
+    if (!rows_('Users').some(own)) add_('Users', { uid: uid, name: t_(d.name, 60), joined: now, effort: JSON.stringify(d.effort || []) });
+  } else if (a === 'post') {
+    if (!t_(d.title) || !t_(d.contact)) return { ok: false, error: 'missing' };
+    add_('Opportunities', { id: 'o' + Utilities.getUuid().slice(0, 8), kind: d.kind === 'seek' ? 'seek' : 'job', title: t_(d.title, 120), why: t_(d.why), time: t_(d.time, 80),
+      skills: t_(d.skills, 120), contact: t_(d.contact, 120), active: 'PENDING', uid: uid, created: now });
+  } else if (a === 'close') {
+    const o = byId_('Opportunities', d.id);
+    if (own(o)) set_('Opportunities', o._row, { active: 'FALSE' });
+  } else if (a === 'request') {
+    const o = byId_('Opportunities', d.opp);
+    if (!o || !live_(o)) return { ok: false, error: 'gone' };
+    if (!t_(d.person)) return { ok: false, error: 'missing' };
+    if (!byId_('Requests', d.id)) add_('Requests', { id: t_(d.id, 20), ts: now, uid: uid, userName: t_(d.name, 60), opp: String(o.id), oppTitle: String(o.title),
+      person: t_(d.person, 60), good: t_(d.good), msg: t_(d.msg, 500), status: ST.WAIT, token: Utilities.getUuid().replace(/-/g, ''), updated: now });
+  } else if (a === 'cancel') {
+    const r = byId_('Requests', d.id);
+    if (own(r) && status_(r) !== ST.DONE) forget_(r);
+  } else if (a === 'owner') {
+    const r = byId_('Requests', d.id), o = r && byId_('Opportunities', r.opp);
+    if (!own(o) || status_(r) !== ST.PERSON) return { ok: false, error: 'state' };
+    if (d.yes) set_('Requests', r._row, { status: ST.OPEN, updated: now }); else forget_(r);
+  } else if (a === 'confirm') {
+    const r = byId_('Requests', d.id);
+    if (!own(r) || status_(r) !== ST.OPEN) return { ok: false, error: 'state' };
+    set_('Requests', r._row, { confirmHelper: now, updated: now });
+    settle_(r.id);
+  } else if (a === 'report') add_('Reports', { ts: now, uid: uid, kind: 'דיווח', text: t_(d.text, 1000) });
+  else if (a === 'community') add_('Communities', { ts: now, uid: uid, community: t_(d.community, 120) });
+  else if (a === 'delete') {
+    const my = {};
+    rows_('Opportunities').filter(own).forEach(function (o) { my[String(o.id)] = 1; });
+    rows_('Requests').forEach(function (r) { if (my[String(r.opp)] && r.uid !== uid && status_(r) !== ST.DONE) forget_(r); });
+    ['Users', 'Opportunities', 'Requests', 'Communities', 'Captures', 'Reports'].forEach(function (n) {
+      rows_(n).filter(own).reverse().forEach(function (r) { sheet_(n).deleteRow(r._row); });
+    });
+    return { ok: true };
+  } else return { ok: false, error: 'action' };
+  return memberState_(uid);
 }
